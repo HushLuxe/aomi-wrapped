@@ -1,0 +1,24 @@
+name: Publish to Aomi
+on:
+  workflow_dispatch:
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install Rust wasm target
+        run: rustup target add wasm32-wasip2
+      - name: Install Aomi CLI
+        run: npm install -g @aomi-labs/cli@2.0.1
+      - name: Test package
+        env:
+          AOMI_BUILD_URL: https://staging.aomi.build
+        run: aomi build test
+      - name: Publish and promote
+        env:
+          AOMI_BUILD_URL: https://staging.aomi.build
+          AOMI_BUILDER_KEY: ${{ secrets.AOMI_BUILDER_KEY }}
+        run: aomi build publish --promote
