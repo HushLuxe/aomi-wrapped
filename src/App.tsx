@@ -231,7 +231,7 @@ export default function App() {
       )}
 
       <footer>
-        <p>Aomi Wrapped · Ethereum mainnet data via Blockscout · read-only &amp; non-custodial</p>
+        <p>Aomi Wrapped · Ethereum mainnet data via Routescan · read-only &amp; non-custodial</p>
         <p className="dim">Built for the Aomi Build Christmas Challenge 🎄</p>
       </footer>
     </main>
