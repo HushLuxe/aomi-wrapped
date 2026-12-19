@@ -1,0 +1,5 @@
+[project]
+publisher = "hushluxe"
+
+[[packages]]
+path = "packages/aomi-wrapped"
