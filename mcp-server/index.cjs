@@ -1,54 +1,113 @@
 #!/usr/bin/env node
 // Aomi Wrapped MCP server (stdio JSON-RPC, no dependencies).
-// Tools: wallet_wrapped, wallet_personality. Read-only Ethereum analysis via Blockscout.
+// Tools: wallet_wrapped, wallet_personality. Read-only Ethereum analysis via Routescan (Blockscout fallback).
 const readline = require("readline");
-const API = "https://eth.blockscout.com/api/v2";
+const ROUTESCAN = "https://api.routescan.io/v2/network/mainnet/evm/1";
+const BLOCKSCOUT = "https://eth.blockscout.com/api/v2";
 const WRAP_YEAR = 2026;
 const TX_CAP = 500;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function getJson(path, tries = 8) {
+async function getJsonUrl(url, tries = 3) {
   let lastErr = new Error("Request failed");
   for (let i = 0; i < tries; i++) {
     try {
-      const res = await fetch(`${API}${path}`, { signal: AbortSignal.timeout(20000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
       if (res.ok) {
         const data = await res.json();
         if (data && typeof data === "object") return data;
         lastErr = new Error("Indexer returned an empty response");
-      } else if (res.status === 404) {
-        throw new Error("Wallet not found on Ethereum mainnet.");
       } else lastErr = new Error(`Indexer error (${res.status})`);
-    } catch (e) {
-      if (String(e.message).startsWith("Wallet not found")) throw e;
-      lastErr = e;
-    }
-    await sleep(Math.min(1500 * (i + 1), 8000));
+    } catch (e) { lastErr = e; }
+    if (i < tries - 1) await sleep(800 * (i + 1));
   }
   throw lastErr;
+}
+async function ethPriceUsd() {
+  try {
+    const d = await getJsonUrl("https://coins.llama.fi/prices/current/coingecko:ethereum", 2);
+    const price = Number(d?.coins?.["coingecko:ethereum"]?.price);
+    return price > 0 ? price : null;
+  } catch { return null; }
 }
 const weiToEth = (wei) => { try { return Number(BigInt(wei || "0")) / 1e18; } catch { return 0; } };
 const shortAddr = (a) => (a.length > 14 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 
-async function fetchTxs(address) {
+const normRoutescan = (t) => ({ hash: t.id || "", value: t.value || "0", timestamp: t.timestamp || "",
+  feeWei: t.burnedFees ?? (t.gasUsed && t.gasPrice ? String(BigInt(t.gasUsed) * BigInt(t.gasPrice)) : "0"),
+  rate: null, fromHash: (t.from || "").toLowerCase(), fromName: null,
+  toHash: (t.to || "").toLowerCase(), toName: null });
+const normBlockscout = (t) => { const rate = t.exchange_rate ? Number(t.exchange_rate) : NaN;
+  return { hash: t.hash || "", value: t.value || "0", timestamp: t.timestamp || "",
+    feeWei: t.fee?.value || "0", rate: rate > 0 ? rate : null,
+    fromHash: (t.from?.hash || "").toLowerCase(), fromName: t.from?.ens_domain_name || t.from?.name || null,
+    toHash: (t.to?.hash || "").toLowerCase(), toName: t.to?.ens_domain_name || t.to?.name || null }; };
+const beforeWrapYearWithData = (items, all) => {
+  const oldest = items[items.length - 1]?.timestamp;
+  return !!oldest && new Date(oldest).getUTCFullYear() < WRAP_YEAR &&
+    all.some((t) => new Date(t.timestamp).getUTCFullYear() === WRAP_YEAR);
+};
+async function fetchTxsRoutescan(address) {
   const txs = [];
-  const started = Date.now();
+  let url = `${ROUTESCAN}/address/${address}/transactions?limit=100`;
+  while (url && txs.length < TX_CAP) {
+    let data;
+    try { data = await getJsonUrl(url); } catch (e) { if (txs.length) break; throw e; }
+    const items = (Array.isArray(data.items) ? data.items : []).map(normRoutescan);
+    txs.push(...items);
+    if (!items.length || beforeWrapYearWithData(items, txs)) break;
+    const next = data.link?.next;
+    url = next ? (next.startsWith("http") ? next : `https://api.routescan.io${next}`) : null;
+  }
+  return txs.slice(0, TX_CAP);
+}
+async function fetchTxsBlockscout(address) {
+  const txs = [];
   let params = null;
   while (txs.length < TX_CAP) {
     const qs = params ? "?" + Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join("&") : "";
     let data;
-    try { data = await getJson(`/addresses/${address}/transactions${qs}`); }
+    try { data = await getJsonUrl(`${BLOCKSCOUT}/addresses/${address}/transactions${qs}`, 2); }
     catch (e) { if (txs.length) break; throw e; }
-    const items = Array.isArray(data.items) ? data.items : [];
+    const items = (Array.isArray(data.items) ? data.items : []).map(normBlockscout);
     txs.push(...items);
     params = data.next_page_params ?? null;
-    if (!params || !items.length) break;
-    if (Date.now() - started > 40000 && txs.length >= 100) break; // time budget
-    const oldest = items[items.length - 1]?.timestamp;
-    if (oldest && new Date(oldest).getUTCFullYear() < WRAP_YEAR &&
-        txs.some((t) => new Date(t.timestamp).getUTCFullYear() === WRAP_YEAR)) break;
+    if (!params || !items.length || beforeWrapYearWithData(items, txs)) break;
   }
   return txs.slice(0, TX_CAP);
+}
+async function fetchTxs(address) {
+  try { return await fetchTxsRoutescan(address); }
+  catch { return fetchTxsBlockscout(address); }
+}
+async function fetchTopAssets(address) {
+  try {
+    const data = await getJsonUrl(`${ROUTESCAN}/address/${address}/erc20-holdings`, 2);
+    const parsed = (data.items ?? []).map((b) => {
+      const decimals = Number(b.tokenDecimals ?? 18);
+      const amount = Number(b.tokenQuantity ?? 0) / 10 ** (isNaN(decimals) ? 18 : decimals);
+      return { symbol: b.tokenSymbol || "?", name: b.tokenName || b.tokenSymbol || "Unknown token",
+        amount, value_usd: null, source: "balance" };
+    }).filter((a) => a.amount > 0).sort((a, b) => b.amount - a.amount);
+    if (parsed.length) return { topAssets: parsed.slice(0, 5), dustCount: 0, dustUsd: 0 };
+  } catch { /* Blockscout fallback */ }
+  try {
+    const balances = await getJsonUrl(`${BLOCKSCOUT}/addresses/${address}/token-balances`, 2);
+    if (Array.isArray(balances)) {
+      const parsed = balances.filter((b) => b?.token?.type === "ERC-20" || !b?.token?.type).map((b) => {
+        const decimals = Number(b.token?.decimals ?? 18);
+        const amount = Number(b.value ?? 0) / 10 ** (isNaN(decimals) ? 18 : decimals);
+        const rate = b.token?.exchange_rate ? Number(b.token.exchange_rate) : NaN;
+        return { symbol: b.token?.symbol || "?", name: b.token?.name || "Unknown token",
+          amount, value_usd: rate > 0 ? amount * rate : null, source: "balance" };
+      }).filter((a) => a.amount > 0);
+      let dustCount = 0, dustUsd = 0;
+      for (const a of parsed) if (a.value_usd > 0 && a.value_usd < 5) { dustCount++; dustUsd += a.value_usd; }
+      return { topAssets: parsed.sort((a, b) => (b.value_usd ?? -1) - (a.value_usd ?? -1) || b.amount - a.amount).slice(0, 5),
+        dustCount, dustUsd };
+    }
+  } catch { /* none */ }
+  return { topAssets: [], dustCount: 0, dustUsd: 0 };
 }
 
 function personalityFor(r, nightShare, uniqueCounterparties) {
@@ -67,25 +126,23 @@ async function walletWrapped({ address }) {
   const addr = String(address || "").trim();
   if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) throw new Error("address must be 0x + 40 hex characters");
   const me = addr.toLowerCase();
-  // Sequential on purpose: the public indexer rate-limits parallel bursts.
   const allTxs = await fetchTxs(addr);
-  const counters = await getJson(`/addresses/${addr}/counters`, 3).catch(() => ({}));
-  const info = await getJson(`/addresses/${addr}`, 3).catch(() => ({}));
-  const balances = await getJson(`/addresses/${addr}/token-balances`, 3).catch(() => []);
+  const price = await ethPriceUsd();
+  const { topAssets, dustCount, dustUsd } = await fetchTopAssets(addr);
   const inYear = allTxs.filter((t) => new Date(t.timestamp).getUTCFullYear() === WRAP_YEAR);
   const useYear = inYear.length >= 3;
   const txs = useYear ? inYear : allTxs;
 
-  let sent = 0, received = 0, feesEth = 0, night = 0, biggest = null, ethPrice = null;
+  let sent = 0, received = 0, feesEth = 0, night = 0, biggest = null, ethPrice = price;
   const counterparty = new Map(), days = new Set(), monthCounts = new Array(12).fill(0);
   for (const tx of txs) {
-    const isSent = (tx.from?.hash || "").toLowerCase() === me;
-    const other = isSent ? tx.to : tx.from;
-    const otherHash = (other?.hash || "").toLowerCase();
-    if (isSent) { sent++; feesEth += weiToEth(tx.fee?.value); } else received++;
+    const isSent = tx.fromHash === me;
+    const otherHash = isSent ? tx.toHash : tx.fromHash;
+    const otherName = isSent ? tx.toName : tx.fromName;
+    if (isSent) { sent++; feesEth += weiToEth(tx.feeWei); } else received++;
     if (otherHash && otherHash !== me) {
-      const cur = counterparty.get(otherHash) || { count: 0, name: other?.ens_domain_name || other?.name || null };
-      cur.count++; counterparty.set(otherHash, cur);
+      const cur = counterparty.get(otherHash) || { count: 0, name: otherName };
+      cur.count++; if (!cur.name) cur.name = otherName; counterparty.set(otherHash, cur);
     }
     const d = new Date(tx.timestamp);
     if (!isNaN(d)) {
@@ -93,12 +150,12 @@ async function walletWrapped({ address }) {
       monthCounts[d.getUTCMonth()]++;
       const h = d.getUTCHours(); if (h >= 22 || h < 5) night++;
     }
-    const rate = tx.exchange_rate ? Number(tx.exchange_rate) : NaN;
-    if (!ethPrice && rate > 0) ethPrice = rate;
+    const rate = tx.rate ?? ethPrice ?? NaN;
+    if (!ethPrice && tx.rate) ethPrice = tx.rate;
     const eth = weiToEth(tx.value);
     if (eth > 0 && (!biggest || eth > biggest.eth)) {
       biggest = { eth, usd: rate > 0 ? eth * rate : null, direction: isSent ? "sent" : "received",
-        counterparty: other?.ens_domain_name || other?.name || (otherHash ? shortAddr(otherHash) : "contract creation"),
+        counterparty: otherName || (otherHash ? shortAddr(otherHash) : "contract creation"),
         date: (tx.timestamp || "").slice(0, 10), hash: tx.hash };
     }
   }
@@ -110,26 +167,11 @@ async function walletWrapped({ address }) {
   }
   const bestie = [...counterparty.entries()].sort((a, b) => b[1].count - a[1].count)[0];
 
-  let topAssets = [], dustCount = 0, dustUsd = 0;
-  if (Array.isArray(balances)) {
-    const parsed = balances
-      .filter((b) => b?.token?.type === "ERC-20" || !b?.token?.type)
-      .map((b) => {
-        const decimals = Number(b.token?.decimals ?? 18);
-        const amount = Number(b.value ?? 0) / 10 ** (isNaN(decimals) ? 18 : decimals);
-        const rate = b.token?.exchange_rate ? Number(b.token.exchange_rate) : NaN;
-        return { symbol: b.token?.symbol || "?", name: b.token?.name || "Unknown token",
-          amount, value_usd: rate > 0 ? amount * rate : null, source: "balance" };
-      }).filter((a) => a.amount > 0);
-    for (const a of parsed) if (a.value_usd > 0 && a.value_usd < 5) { dustCount++; dustUsd += a.value_usd; }
-    topAssets = parsed.sort((a, b) => (b.value_usd ?? -1) - (a.value_usd ?? -1)).slice(0, 5);
-  }
-
   const report = {
-    address: addr, ens_name: info?.ens_domain_name || info?.name || null, year: WRAP_YEAR,
+    address: addr, ens_name: null, year: WRAP_YEAR,
     scope: useYear ? `${WRAP_YEAR} activity` : `most recent ${txs.length} transactions (little ${WRAP_YEAR} activity)`,
     sampled_txs: allTxs.length,
-    total_txs_all_time: counters?.transactions_count ? Number(counters.transactions_count) : null,
+    total_txs_all_time: null,
     tx_count: txs.length, sent, received,
     active_days: days.size, active_months: monthCounts.filter((c) => c > 0).length,
     month_counts: monthCounts, longest_streak_days: streak,
