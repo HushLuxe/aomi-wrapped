@@ -1,6 +1,7 @@
 // Aomi Wrapped — Ethereum wallet year-in-review analysis.
-// Data: Blockscout public API (no key). Read-only; nothing is signed or sent.
-const API = 'https://eth.blockscout.com/api/v2'
+// Data: Routescan public API (no key), Blockscout fallback. Read-only; nothing is signed or sent.
+const ROUTESCAN = 'https://api.routescan.io/v2/network/mainnet/evm/1'
+const BLOCKSCOUT = 'https://eth.blockscout.com/api/v2'
 export const SAMPLE_WALLET = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
 export const WRAP_YEAR = 2026
 const TX_CAP = 500
@@ -51,36 +52,42 @@ interface Tx {
   hash: string
   value: string
   timestamp: string
-  fee?: { value?: string } | null
-  exchange_rate?: string | null
-  from?: { hash?: string; name?: string | null; ens_domain_name?: string | null } | null
-  to?: { hash?: string; name?: string | null; ens_domain_name?: string | null } | null
-  status?: string
+  feeWei: string
+  rate: number | null
+  fromHash: string
+  fromName: string | null
+  toHash: string
+  toName: string | null
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-async function getJson(path: string, tries = 8): Promise<any> {
+async function getJsonUrl(url: string, tries = 3): Promise<any> {
   let lastErr: Error = new Error('Request failed')
   for (let i = 0; i < tries; i++) {
     try {
-      const res = await fetch(`${API}${path}`, { signal: AbortSignal.timeout(20000) })
+      const res = await fetch(url, { signal: AbortSignal.timeout(20000) })
       if (res.ok) {
         const data = await res.json()
         if (data && typeof data === 'object') return data
         lastErr = new Error('Indexer returned an empty response')
-      } else if (res.status === 404) {
-        throw new Error('Wallet not found on Ethereum mainnet. Check the address and try again.')
       } else {
         lastErr = new Error(`Indexer error (${res.status}). Try again in a moment.`)
       }
     } catch (e) {
-      if (e instanceof Error && e.message.startsWith('Wallet not found')) throw e
       lastErr = e instanceof Error ? e : new Error('Network error')
     }
-    await sleep(Math.min(1500 * (i + 1), 8000))
+    if (i < tries - 1) await sleep(800 * (i + 1))
   }
   throw lastErr
+}
+
+async function ethPriceUsd(): Promise<number | null> {
+  try {
+    const d = await getJsonUrl('https://coins.llama.fi/prices/current/coingecko:ethereum', 2)
+    const price = Number(d?.coins?.['coingecko:ethereum']?.price)
+    return price > 0 ? price : null
+  } catch { return null }
 }
 
 export function isValidAddress(a: string): boolean {
@@ -94,33 +101,101 @@ const weiToEth = (wei: string | undefined | null): number => {
   try { return Number(BigInt(wei)) / 1e18 } catch { return Number(wei) / 1e18 || 0 }
 }
 
-async function fetchTxs(address: string, onProgress?: (n: number) => void): Promise<Tx[]> {
+function normRoutescan(t: any): Tx {
+  const fee = t.burnedFees ?? (t.gasUsed && t.gasPrice ? String(BigInt(t.gasUsed) * BigInt(t.gasPrice)) : '0')
+  return { hash: t.id || '', value: t.value || '0', timestamp: t.timestamp || '', feeWei: fee,
+    rate: null, fromHash: (t.from || '').toLowerCase(), fromName: null,
+    toHash: (t.to || '').toLowerCase(), toName: null }
+}
+function normBlockscout(t: any): Tx {
+  const rate = t.exchange_rate ? Number(t.exchange_rate) : NaN
+  return { hash: t.hash || '', value: t.value || '0', timestamp: t.timestamp || '',
+    feeWei: t.fee?.value || '0', rate: rate > 0 ? rate : null,
+    fromHash: (t.from?.hash || '').toLowerCase(), fromName: t.from?.ens_domain_name || t.from?.name || null,
+    toHash: (t.to?.hash || '').toLowerCase(), toName: t.to?.ens_domain_name || t.to?.name || null }
+}
+const beforeWrapYearWithData = (items: Tx[], all: Tx[]) => {
+  const oldest = items[items.length - 1]?.timestamp
+  return !!oldest && new Date(oldest).getUTCFullYear() < WRAP_YEAR &&
+    all.some((t) => new Date(t.timestamp).getUTCFullYear() === WRAP_YEAR)
+}
+
+async function fetchTxsRoutescan(address: string, onProgress?: (n: number) => void): Promise<Tx[]> {
   const txs: Tx[] = []
-  const started = Date.now()
+  let url: string | null = `${ROUTESCAN}/address/${address}/transactions?limit=100`
+  while (url && txs.length < TX_CAP) {
+    let data: any
+    try { data = await getJsonUrl(url) } catch (e) { if (txs.length) break; throw e }
+    const items: Tx[] = (Array.isArray(data.items) ? data.items : []).map(normRoutescan)
+    txs.push(...items)
+    onProgress?.(txs.length)
+    if (!items.length || beforeWrapYearWithData(items, txs)) break
+    const next = data.link?.next
+    url = next ? (next.startsWith('http') ? next : `https://api.routescan.io${next}`) : null
+  }
+  return txs.slice(0, TX_CAP)
+}
+
+async function fetchTxsBlockscout(address: string, onProgress?: (n: number) => void): Promise<Tx[]> {
+  const txs: Tx[] = []
   let params: Record<string, unknown> | null = null
   while (txs.length < TX_CAP) {
-    const qs = params
-      ? '?' + Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
-      : ''
+    const qs = params ? '?' + Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&') : ''
     let data: any
-    try {
-      data = await getJson(`/addresses/${address}/transactions${qs}`)
-    } catch (e) {
-      if (txs.length) break // keep what we have; indexer is flaky mid-pagination
-      throw e
-    }
-    const items: Tx[] = Array.isArray(data.items) ? data.items : []
+    try { data = await getJsonUrl(`${BLOCKSCOUT}/addresses/${address}/transactions${qs}`, 2) }
+    catch (e) { if (txs.length) break; throw e }
+    const items: Tx[] = (Array.isArray(data.items) ? data.items : []).map(normBlockscout)
     txs.push(...items)
     onProgress?.(txs.length)
     params = data.next_page_params ?? null
-    if (!params || items.length === 0) break
-    // Time budget: a story in ~40s beats a perfect sample in 4 minutes.
-    if (Date.now() - started > 40000 && txs.length >= 100) break
-    // Stop paging once we are clearly before the wrap year and already have data.
-    const oldest = items[items.length - 1]?.timestamp
-    if (oldest && new Date(oldest).getUTCFullYear() < WRAP_YEAR && txs.some((t) => new Date(t.timestamp).getUTCFullYear() === WRAP_YEAR)) break
+    if (!params || !items.length || beforeWrapYearWithData(items, txs)) break
   }
   return txs.slice(0, TX_CAP)
+}
+
+async function fetchTxs(address: string, onProgress?: (n: number) => void): Promise<Tx[]> {
+  try {
+    return await fetchTxsRoutescan(address, onProgress)
+  } catch {
+    return fetchTxsBlockscout(address, onProgress)
+  }
+}
+
+async function fetchTopAssets(address: string): Promise<{ topAssets: TopAsset[]; dustCount: number; dustValueUsd: number }> {
+  // Routescan ERC-20 holdings: amounts only, no USD prices — rank by amount, label honestly.
+  try {
+    const data = await getJsonUrl(`${ROUTESCAN}/address/${address}/erc20-holdings`, 2)
+    const parsed: TopAsset[] = (data.items ?? [])
+      .map((b: any) => {
+        const decimals = Number(b.tokenDecimals ?? 18)
+        const amount = Number(b.tokenQuantity ?? 0) / 10 ** (isNaN(decimals) ? 18 : decimals)
+        return { symbol: b.tokenSymbol || '?', name: b.tokenName || b.tokenSymbol || 'Unknown token',
+          amount, valueUsd: null, source: 'balance' as const }
+      })
+      .filter((a: TopAsset) => a.amount > 0)
+      .sort((a: TopAsset, b: TopAsset) => b.amount - a.amount)
+    if (parsed.length) return { topAssets: parsed.slice(0, 5), dustCount: 0, dustValueUsd: 0 }
+  } catch { /* fall through to Blockscout */ }
+  try {
+    const balances = await getJsonUrl(`${BLOCKSCOUT}/addresses/${address}/token-balances`, 2)
+    if (Array.isArray(balances)) {
+      const parsed: TopAsset[] = balances
+        .filter((b: any) => b?.token?.type === 'ERC-20' || !b?.token?.type)
+        .map((b: any) => {
+          const decimals = Number(b.token?.decimals ?? 18)
+          const amount = Number(b.value ?? 0) / 10 ** (isNaN(decimals) ? 18 : decimals)
+          const rate = b.token?.exchange_rate ? Number(b.token.exchange_rate) : NaN
+          return { symbol: b.token?.symbol || '?', name: b.token?.name || b.token?.symbol || 'Unknown token',
+            amount, valueUsd: rate > 0 ? amount * rate : null, source: 'balance' as const }
+        })
+        .filter((a: TopAsset) => a.amount > 0)
+      let dustCount = 0, dustValueUsd = 0
+      for (const a of parsed) if (a.valueUsd !== null && a.valueUsd > 0 && a.valueUsd < 5) { dustCount++; dustValueUsd += a.valueUsd }
+      const topAssets = parsed.sort((a, b) => (b.valueUsd ?? -1) - (a.valueUsd ?? -1) || b.amount - a.amount).slice(0, 5)
+      return { topAssets, dustCount, dustValueUsd }
+    }
+  } catch { /* no assets */ }
+  return { topAssets: [], dustCount: 0, dustValueUsd: 0 }
 }
 
 function personalityFor(r: Omit<WrappedReport, 'personality'>, nightShare: number, uniqueCounterparties: number): Personality {
@@ -143,14 +218,12 @@ export async function analyseWallet(
   if (!isValidAddress(address)) throw new Error('That is not a valid Ethereum address. Paste a 0x address with 40 hex characters.')
   const me = address.toLowerCase()
 
-  // Sequential on purpose: the public indexer rate-limits parallel bursts.
   onStage?.('Aomi is scanning transactions…')
   const allTxs = await fetchTxs(address, (n) => onStage?.(`Aomi is scanning transactions… (${n} found)`))
-  const counters = await getJson(`/addresses/${address}/counters`, 3).catch(() => ({}))
-  const info = await getJson(`/addresses/${address}`, 3).catch(() => ({}))
+  const price = await ethPriceUsd()
 
   onStage?.('Aomi is identifying top assets…')
-  const balances = await getJson(`/addresses/${address}/token-balances`, 3).catch(() => [])
+  const { topAssets, dustCount, dustValueUsd } = await fetchTopAssets(address)
 
   // Scope: wrap year if enough activity, else most recent activity, labelled honestly.
   const inYear = allTxs.filter((t) => new Date(t.timestamp).getUTCFullYear() === WRAP_YEAR)
@@ -168,18 +241,17 @@ export async function analyseWallet(
   const counterparty = new Map<string, { count: number; name: string | null }>()
   const days = new Set<string>()
   const monthCounts = new Array(12).fill(0)
-  let ethPrice: number | null = null
+  let ethPrice: number | null = price
 
   for (const tx of txs) {
-    const from = (tx.from?.hash || '').toLowerCase()
-    const isSent = from === me
-    const other = isSent ? tx.to : tx.from
-    const otherHash = (other?.hash || '').toLowerCase()
-    if (isSent) { sent++; feesEth += weiToEth(tx.fee?.value) } else received++
+    const isSent = tx.fromHash === me
+    const otherHash = isSent ? tx.toHash : tx.fromHash
+    const otherName = isSent ? tx.toName : tx.fromName
+    if (isSent) { sent++; feesEth += weiToEth(tx.feeWei) } else received++
     if (otherHash && otherHash !== me) {
-      const cur = counterparty.get(otherHash) || { count: 0, name: other?.ens_domain_name || other?.name || null }
+      const cur = counterparty.get(otherHash) || { count: 0, name: otherName }
       cur.count++
-      if (!cur.name) cur.name = other?.ens_domain_name || other?.name || null
+      if (!cur.name) cur.name = otherName
       counterparty.set(otherHash, cur)
     }
     const d = new Date(tx.timestamp)
@@ -189,15 +261,15 @@ export async function analyseWallet(
       const h = d.getUTCHours()
       if (h >= 22 || h < 5) night++
     }
-    const rate = tx.exchange_rate ? Number(tx.exchange_rate) : NaN
-    if (!ethPrice && rate > 0) ethPrice = rate
+    const rate = tx.rate ?? ethPrice ?? NaN
+    if (!ethPrice && tx.rate) ethPrice = tx.rate
     const eth = weiToEth(tx.value)
     if (eth > 0 && (!biggest || eth > biggest.eth)) {
       biggest = {
         eth,
         usd: rate > 0 ? eth * rate : null,
         direction: isSent ? 'sent' : 'received',
-        counterparty: other?.ens_domain_name || other?.name || (otherHash ? shortAddr(otherHash) : 'contract creation'),
+        counterparty: otherName || (otherHash ? shortAddr(otherHash) : 'contract creation'),
         date: tx.timestamp?.slice(0, 10) || '',
         hash: tx.hash,
       }
@@ -222,50 +294,14 @@ export async function analyseWallet(
 
   const bestieEntry = [...counterparty.entries()].sort((a, b) => b[1].count - a[1].count)[0]
 
-  // Top assets from balances; fall back to token-transfer frequency.
-  let topAssets: TopAsset[] = []
-  let dustCount = 0, dustValueUsd = 0
-  if (Array.isArray(balances)) {
-    const parsed = balances
-      .filter((b: any) => b?.token?.type === 'ERC-20' || !b?.token?.type)
-      .map((b: any) => {
-        const decimals = Number(b.token?.decimals ?? 18)
-        const amount = Number(b.value ?? 0) / 10 ** (isNaN(decimals) ? 18 : decimals)
-        const rate = b.token?.exchange_rate ? Number(b.token.exchange_rate) : NaN
-        return {
-          symbol: b.token?.symbol || '?', name: b.token?.name || b.token?.symbol || 'Unknown token',
-          amount, valueUsd: rate > 0 ? amount * rate : null, source: 'balance' as const,
-        }
-      })
-      .filter((a: TopAsset) => a.amount > 0)
-    for (const a of parsed) {
-      if (a.valueUsd !== null && a.valueUsd > 0 && a.valueUsd < 5) { dustCount++; dustValueUsd += a.valueUsd }
-    }
-    topAssets = parsed
-      .sort((a, b) => (b.valueUsd ?? -1) - (a.valueUsd ?? -1) || b.amount - a.amount)
-      .slice(0, 5)
-  }
-  if (!topAssets.length) {
-    onStage?.('Aomi is checking token activity…')
-    const transfers = await getJson(`/addresses/${address}/token-transfers`, 3).catch(() => ({}))
-    const freq = new Map<string, TopAsset>()
-    for (const t of (transfers.items ?? [])) {
-      const sym = t.token?.symbol || '?'
-      const cur = freq.get(sym) || { symbol: sym, name: t.token?.name || sym, amount: 0, valueUsd: null, source: 'activity' as const, transfers: 0 }
-      cur.transfers = (cur.transfers || 0) + 1
-      freq.set(sym, cur)
-    }
-    topAssets = [...freq.values()].sort((a, b) => (b.transfers || 0) - (a.transfers || 0)).slice(0, 5)
-  }
-
   onStage?.('Aomi is revealing your on-chain personality…')
   const base: Omit<WrappedReport, 'personality'> = {
     address,
-    ensName: info?.ens_domain_name || info?.name || null,
+    ensName: null,
     year: WRAP_YEAR,
     scopeLabel,
     sampledTxs: allTxs.length,
-    totalTxsAllTime: counters?.transactions_count ? Number(counters.transactions_count) : null,
+    totalTxsAllTime: null, // Routescan has no lifetime counter endpoint
     txCount: txs.length,
     sentCount: sent,
     receivedCount: received,
