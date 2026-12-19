@@ -1,0 +1,6 @@
+#:schema ../../aomi.schema.json
+[package]
+name = "aomi-wrapped"
+description = "On-chain year in review: turn an Ethereum wallet's activity into a story — top assets, biggest move, on-chain bestie, fees and personality. Read-only."
+world = 1
+skills = [{ id = "aomi-wrapped", path = "skills/aomi-wrapped.md", description = "Use when the user wants a Wrapped-style year-in-review, activity summary or personality for an Ethereum wallet address." }]
