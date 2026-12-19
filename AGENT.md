@@ -14,8 +14,8 @@ type — then optionally suggests simulation-only next actions.
 | `wallet_wrapped` | Aomi package (Rust, SDK 8) + MCP server | Full story report for an address |
 | `wallet_personality` | Aomi package + MCP server | Personality + headline stats |
 
-Both are read-only. Data source: Blockscout public API for Ethereum
-mainnet (no key). Transactions paginated to a 500 cap, scoped to 2026
+Both are read-only. Data source: Routescan public API for Ethereum
+mainnet (no key), Blockscout fallback; ETH/USD via DefiLlama. Transactions paginated to a 500 cap, scoped to 2026
 with an honestly-labelled recent-activity fallback.
 
 ## Surfaces
